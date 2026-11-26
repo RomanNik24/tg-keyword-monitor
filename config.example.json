@@ -1,5 +1,12 @@
 {
   "chats": ["@example_channel", "https://t.me/example_group", -1001234567890],
+  "test_chats": [-1002345678901],
+  "cloud_polling": {
+    "@example_channel": {"interval_seconds": 20},
+    "@example_group": {"interval_seconds": 40},
+    "-1001234567890": {"interval_seconds": 90},
+    "-1002345678901": {"enabled": false}
+  },
   "rules": [
     {"keywords": ["информатика", "python"]},
     {"keywords": ["математика", "алгебра"], "exclude_words": ["егэ"]}

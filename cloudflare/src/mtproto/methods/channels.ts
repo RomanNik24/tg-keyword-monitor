@@ -2,10 +2,8 @@ import { invoke, type InvokeResult } from '../client';
 import { TlWriter, rpcErrorFrom, wrapInitConnection, type InitConnection, type TlObject } from '../tl';
 
 const GET_CHANNEL_DIFFERENCE = 0x03173d78;
-const GET_MESSAGES = 0xad8c9a23;
 const INPUT_CHANNEL = 0xf35aec28;
 const CHANNEL_MESSAGES_FILTER_EMPTY = 0x94d42ee7;
-const INPUT_MESSAGE_ID = 0xa676a322;
 
 export type InputChannel = {
   /** Bare channel id (no `-100` prefix), as a string so the full 64 bits survive JSON. */
@@ -32,14 +30,6 @@ function writeInputChannel(writer: TlWriter, input: InputChannel): TlWriter {
 export function encodeChannelDifferenceRequest(input: InputChannel & { pts: number; limit: number }): Uint8Array {
   const writer = new TlWriter().uint(GET_CHANNEL_DIFFERENCE).uint(0);
   writeInputChannel(writer, input).uint(CHANNEL_MESSAGES_FILTER_EMPTY).int(input.pts).int(input.limit);
-  return writer.result();
-}
-
-/** `channels.getMessages#ad8c9a23` by id. Absent ids come back as `messageEmpty`. */
-export function encodeGetMessagesRequest(input: InputChannel & { messageIds: number[] }): Uint8Array {
-  const writer = new TlWriter().uint(GET_MESSAGES);
-  writeInputChannel(writer, input).vector(input.messageIds.length);
-  for (const id of input.messageIds) writer.uint(INPUT_MESSAGE_ID).int(id);
   return writer.result();
 }
 
@@ -90,20 +80,6 @@ export function reduceDifference(difference: TlObject): ChannelDiff {
   };
 }
 
-export function reduceMessages(value: TlObject, requested: number[]): { present: number[]; absent: number[] } {
-  if (value._ === 'mt_rpc_error') throw rpcErrorFrom(value);
-  if (value._ !== 'messages.channelMessages' && value._ !== 'messages.messages') {
-    throw new Error(`Unexpected getMessages result: ${value._}`);
-  }
-  const present = new Set((value.messages as TlObject[])
-    .filter((message) => message._ !== 'messageEmpty' && typeof message.id === 'number')
-    .map((message) => message.id as number));
-  return {
-    present: requested.filter((id) => present.has(id)),
-    absent: requested.filter((id) => !present.has(id)),
-  };
-}
-
 export type ChannelCallInput = InputChannel & {
   session: string;
   serverSalt?: string;
@@ -129,20 +105,6 @@ export async function getChannelDifference(
   const result = await call(input, encodeChannelDifferenceRequest(input));
   return {
     diff: reduceDifference(result.value),
-    raw: result.value,
-    responseBytes: result.responseBytes,
-    serverSalt: result.serverSalt,
-    initialized: true,
-  };
-}
-
-/** Which of `messageIds` still exist. Telegram answers `messageEmpty` for deleted ones. */
-export async function checkMessages(
-  input: ChannelCallInput & { messageIds: number[] },
-): Promise<CallState & { present: number[]; absent: number[]; raw: TlObject }> {
-  const result = await call(input, encodeGetMessagesRequest(input));
-  return {
-    ...reduceMessages(result.value, input.messageIds),
     raw: result.value,
     responseBytes: result.responseBytes,
     serverSalt: result.serverSalt,

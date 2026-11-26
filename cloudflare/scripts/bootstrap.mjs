@@ -1,9 +1,10 @@
-// Синхронизирует настройки Worker с bootstrap.json (run.bat --cloud-export).
+// Синхронизирует экспорт Telegram и интервалы из config.json с Worker.
 // Использование:
 //   node scripts/bootstrap.mjs <URL воркера> [интервал_мс] [--rewind N]
 // ADMIN_SECRET берётся из переменной окружения или из .dev.vars.
 // --rewind N отматывает курсор на N событий назад, чтобы проверить работу на старых сообщениях.
 import { readFileSync } from 'node:fs';
+import { applyPolling } from './polling.mjs';
 
 const args = process.argv.slice(2);
 const rewindIndex = args.indexOf('--rewind');
@@ -26,12 +27,15 @@ function readSecret() {
 const secret = readSecret();
 if (!secret) throw new Error('Не задан ADMIN_SECRET');
 const data = JSON.parse(readFileSync(new URL('../bootstrap.json', import.meta.url), 'utf8'));
+const configPath = new URL('../../config.json', import.meta.url);
+const config = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+const chats = applyPolling(data.chats, config.cloud_polling);
 const headers = { authorization: `Bearer ${secret}`, 'content-type': 'application/json' };
 
 const response = await fetch(new URL('/sync', baseUrl), {
   method: 'POST',
   headers,
-  body: JSON.stringify({ ...data, intervalMs, rewind }),
+  body: JSON.stringify({ ...data, chats, intervalMs, rewind }),
 });
 if (response.status === 409) {
   throw new Error('Уже выполняется синхронизация. Повторите команду после её завершения.');

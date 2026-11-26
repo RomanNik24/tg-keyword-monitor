@@ -30,6 +30,7 @@ type Setup = {
   dedupMinutes: number;
   /** Тестовый чат: свои сообщения тоже проверяются, повторы не подавляются. */
   test?: boolean;
+  polling?: { intervalMs?: number; enabled?: boolean };
 };
 
 type State = {
@@ -81,6 +82,14 @@ function validateSync(input: SyncInput): void {
         !Number.isSafeInteger(chat.pts) || chat.pts < 1 || ids.has(chat.channelId)) {
       throw new Error('Invalid or repeated chat');
     }
+    const polling = chat.polling;
+    if (polling !== undefined &&
+        (!polling || typeof polling !== 'object' || Array.isArray(polling) ||
+          (polling.intervalMs !== undefined &&
+            (!Number.isSafeInteger(polling.intervalMs) || polling.intervalMs < MIN_INTERVAL)) ||
+          (polling.enabled !== undefined && typeof polling.enabled !== 'boolean'))) {
+      throw new Error('Invalid chat polling configuration');
+    }
     ids.add(chat.channelId);
   }
 }
@@ -131,6 +140,7 @@ export class ChannelWatcher extends DurableObject<Env> {
     const post = request.method === 'POST';
     if (pathname === '/bootstrap' && post) return this.runExclusive(() => this.bootstrap(request));
     if (pathname === '/start' && post) return this.runExclusive(() => this.start(request));
+    if (pathname === '/resume' && post) return this.runExclusive(() => this.start(request, true));
     if (pathname === '/stop' && post) {
       await this.stopPolling();
       return json({ stopped: true });
@@ -242,15 +252,18 @@ export class ChannelWatcher extends DurableObject<Env> {
         this.ctx.storage.get<State>('state'),
         this.ctx.storage.getAlarm(),
       ]);
-      const interval = intervalMs === undefined
+      const requestedInterval = setup.polling?.intervalMs ?? intervalMs;
+      const interval = requestedInterval === undefined
         ? previous?.intervalMs ?? DEFAULT_INTERVAL
-        : Math.max(intervalMs || DEFAULT_INTERVAL, MIN_INTERVAL);
-      const enabled = activate || !previous || previous.enabled;
+        : Math.max(requestedInterval || DEFAULT_INTERVAL, MIN_INTERVAL);
+      const enabled = setup.polling?.enabled ?? (activate || !previous || previous.enabled);
       const sameSession = previousSetup?.session === setup.session;
       const setupChanged = !previousSetup || !sameSession ||
         previousSetup.accessHash !== setup.accessHash || previousSetup.title !== setup.title ||
         previousSetup.username !== setup.username || previousSetup.dedupMinutes !== setup.dedupMinutes ||
         Boolean(previousSetup.test) !== Boolean(setup.test) ||
+        previousSetup.polling?.intervalMs !== setup.polling?.intervalMs ||
+        previousSetup.polling?.enabled !== setup.polling?.enabled ||
         JSON.stringify(previousSetup.config) !== JSON.stringify(setup.config);
       const reset = !previous || rewind > 0;
       const stateChanged = reset || !sameSession || previous.enabled !== enabled || previous.intervalMs !== interval;
@@ -263,17 +276,21 @@ export class ChannelWatcher extends DurableObject<Env> {
       } else if (setupChanged) await this.ctx.storage.put('setup', setup);
       const reschedule = enabled && (!alarm || reset || previous?.intervalMs !== interval);
       if (reschedule) await this.ctx.storage.setAlarm(Date.now() + 1_000);
+      const unschedule = !enabled && alarm !== null;
+      if (unschedule) await this.ctx.storage.deleteAlarm();
       if (rewind > 0) await this.ctx.storage.delete('deliveries');
-      return setupChanged || stateChanged || reschedule;
+      return setupChanged || stateChanged || reschedule || unschedule;
     });
   }
 
   stopPolling(): Promise<void> {
-    return this.runExclusive(async () => {
-      const state = await this.ctx.storage.get<State>('state');
-      if (state?.enabled) await this.ctx.storage.put('state', { ...state, enabled: false });
-      await this.ctx.storage.deleteAlarm();
-    });
+    return this.runExclusive(() => this.pause());
+  }
+
+  private async pause(): Promise<void> {
+    const state = await this.ctx.storage.get<State>('state');
+    if (state?.enabled) await this.ctx.storage.put('state', { ...state, enabled: false });
+    if (await this.ctx.storage.getAlarm() !== null) await this.ctx.storage.deleteAlarm();
   }
 
   private async bootstrap(request: Request): Promise<Response> {
@@ -288,10 +305,26 @@ export class ChannelWatcher extends DurableObject<Env> {
     return json({ bootstrapped: true, title: setup.title, pts });
   }
 
-  private async start(request: Request): Promise<Response> {
+  private async start(request: Request, respectSchedule = false): Promise<Response> {
     const body = await request.json<{ intervalMs?: number }>().catch(() => ({} as { intervalMs?: number }));
-    const interval = Math.max(Number(body.intervalMs) || DEFAULT_INTERVAL, MIN_INTERVAL);
-    await this.saveState({ enabled: true, intervalMs: interval });
+    const state = await this.state();
+    const polling = (await this.setup()).polling;
+    if (respectSchedule && polling?.enabled === false) {
+      await this.pause();
+      return json({ started: false, paused: true, intervalMs: state.intervalMs });
+    }
+    const requestedInterval = Number(body.intervalMs) || undefined;
+    const interval = Math.max(
+      respectSchedule
+        ? polling?.intervalMs ?? requestedInterval ?? state.intervalMs
+        : requestedInterval ?? polling?.intervalMs ?? state.intervalMs,
+      MIN_INTERVAL,
+    );
+    if (!state.enabled || state.intervalMs !== interval) {
+      await this.saveState({ enabled: true, intervalMs: interval });
+    } else if (await this.ctx.storage.getAlarm() !== null) {
+      return json({ started: true, intervalMs: interval });
+    }
     await this.ctx.storage.setAlarm(Date.now() + 1_000);
     return json({ started: true, intervalMs: interval });
   }
@@ -432,9 +465,10 @@ export default {
     }
     if (url.pathname === '/status' || url.pathname === '/start' || url.pathname === '/stop') {
       const body = request.method === 'POST' ? await request.text() : undefined;
+      const watcherPath = url.pathname === '/start' ? '/resume' : url.pathname;
       const results = await Promise.all((await hub.chats()).map(async (id) => {
         const stub = env.WATCHER.get(env.WATCHER.idFromName(id));
-        const res = await stub.fetch(`https://watcher${url.pathname}`, { method: request.method, body });
+        const res = await stub.fetch(`https://watcher${watcherPath}`, { method: request.method, body });
         return { id, ...(await res.json<Record<string, unknown>>()) };
       }));
       return json(results);

@@ -82,17 +82,6 @@ class ByteReader {
   }
 }
 
-/** Open and close one obfuscated socket without sending anything. Useful as a CPU-budget floor. */
-export async function probeTransport(sessionValue: string): Promise<void> {
-  const session = parseStringSession(sessionValue);
-  const transport = new WorkerWebSocketTransport();
-  try {
-    await transport.connect(TELEGRAM_DC_HOSTS[session.dcId]);
-  } finally {
-    transport.close();
-  }
-}
-
 function longBytes(value: bigint): Uint8Array {
   const result = new Uint8Array(8);
   new DataView(result.buffer).setBigInt64(0, value, true);
