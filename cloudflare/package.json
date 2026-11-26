@@ -1,0 +1,22 @@
+{
+  "name": "tg-keyword-monitor-cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
+    "bootstrap": "node scripts/bootstrap.mjs"
+  },
+  "dependencies": {
+    "@cryptography/aes": "^0.1.1",
+    "@mtcute/tl": "^223.0.0",
+    "@mtcute/tl-runtime": "^0.32.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261019.1",
+    "typescript": "^5.9.2",
+    "wrangler": "^4.151.3"
+  }
+}

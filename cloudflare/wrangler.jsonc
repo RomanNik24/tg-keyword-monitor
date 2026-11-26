@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tg-keyword-monitor",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [
+      { "name": "WATCHER", "class_name": "ChannelWatcher" },
+      { "name": "HUB", "class_name": "Hub" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChannelWatcher", "Hub"] }]
+  // Секреты (wrangler secret put): ADMIN_SECRET, API_ID, BOT_TOKEN, NOTIFY_CHAT_ID.
+  // Локально они берутся из .dev.vars.
+}

@@ -1,0 +1,10 @@
+.venv
+.git
+__pycache__
+data
+tests
+deploy
+.env
+*.session
+*.bat
+*.md

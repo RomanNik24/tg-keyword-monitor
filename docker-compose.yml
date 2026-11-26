@@ -1,0 +1,14 @@
+services:
+  monitor:
+    build: .
+    container_name: tg-keyword-monitor
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+      - ./config.json:/app/config.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"

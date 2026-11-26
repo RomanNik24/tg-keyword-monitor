@@ -1,0 +1,12 @@
+{
+  "chats": ["@example_channel", "https://t.me/example_group", -1001234567890],
+  "rules": [
+    {"keywords": ["информатика", "python"]},
+    {"keywords": ["математика", "алгебра"], "exclude_words": ["егэ"]}
+  ],
+  "keywords": [],
+  "exclude_words": ["набираю учеников"],
+  "regex": [],
+  "use_morphology": true,
+  "dedup_minutes": 60
+}
