@@ -343,7 +343,10 @@ async def cmd_cloud_export(cfg: Config) -> None:
     try:
         await ensure_authorized(client)
         for refs, test in ((full_cfg.chats, False), (full_cfg.test_chats, True)):
-            for entity in await resolve_chats(client, refs):
+            entities = await resolve_chats(client, refs)
+            if len(entities) != len(refs):
+                raise ConfigError("Не удалось найти все настроенные чаты. Облачный экспорт не обновлён")
+            for entity in entities:
                 if not isinstance(entity, Channel):
                     skipped.append(chat_title(entity))
                     continue
@@ -358,6 +361,11 @@ async def cmd_cloud_export(cfg: Config) -> None:
                 })
     finally:
         await client.disconnect()
+    if skipped:
+        raise ConfigError(
+            "Cloudflare поддерживает только каналы и супергруппы. Экспорт не обновлён. "
+            "Не поддерживаются: " + ", ".join(skipped)
+        )
     out = ROOT / "cloudflare" / "bootstrap.json"
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps({
@@ -373,10 +381,6 @@ async def cmd_cloud_export(cfg: Config) -> None:
         },
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info("Готово: %d каналов/супергрупп записано в %s", len(chats), out)
-    if skipped:
-        log.warning("Обычные группы не поддерживаются в облаке, пропущены: %s. "
-                    "Преобразуйте их в супергруппу (в настройках группы: "
-                    "«История чата для новых участников» → «Видна»)", ", ".join(skipped))
 
 
 async def cmd_logout(cfg: Config) -> None:

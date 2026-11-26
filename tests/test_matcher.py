@@ -95,6 +95,18 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(self.m.match("Ищу репетитора по математике, 7 класс").matched)
         self.assertFalse(self.m.match("Профильная математика").matched)
 
+    def test_hyphen_and_negated_ege(self):
+        self.assertTrue(self.m.match("ОГЭ-математика").matched)
+        self.assertTrue(self.m.match("Математика, не ЕГЭ").matched)
+        for text in (
+            "Математика-ЕГЭ",
+            "Математика, не ЕГЭ или всё-таки ЕГЭ",
+            "Математика, не только ЕГЭ",
+            "Математика, не. ЕГЭ",
+            "Математика, не\nЕГЭ",
+        ):
+            self.assertFalse(self.m.match(text).matched, text)
+
     def test_global_exclude_wins(self):
         self.assertFalse(self.m.match("Набираю учеников на информатику").matched)
 

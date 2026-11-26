@@ -16,7 +16,9 @@ type Token = { start: number; end: number; text: string; stem?: string };
 type Compiled = string[] | string;
 type Phrase = { source: string; compiled: Compiled };
 
-const TOKEN = /[\p{L}\p{N}_]+(?:-[\p{L}\p{N}_]+)*/gu;
+const TOKEN = /[\p{L}\p{N}_]+/gu;
+const NEGATION_BEFORE = /(?:^|[^\p{L}\p{N}_])не[^\S\r\n]+$/u;
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
 
 const norm = (text: string): string => text.toLowerCase().replace(/ё/g, 'е');
 
@@ -132,7 +134,13 @@ export class Matcher {
     for (const rule of this.rules) {
       const hits = rule.keywords.flatMap((k) => this.find(k.compiled, normText, tokens));
       if (!hits.length) continue;
-      const blocker = rule.excludes.find((e) => this.find(e.compiled, normText, tokens).length);
+      const blocker = rule.excludes.find((ex) => {
+        const matches = this.find(ex.compiled, normText, tokens);
+        if (norm(ex.source.trim()) !== 'егэ') return matches.length > 0;
+        return matches.some(([start, end]) =>
+          WORD_CHAR.test(normText[end] ?? '') || !NEGATION_BEFORE.test(normText.slice(0, start)),
+        );
+      });
       if (blocker) blockedBy = blocker.source;
       else for (const s of hits) spans.set(`${s[0]}:${s[1]}`, s);
     }

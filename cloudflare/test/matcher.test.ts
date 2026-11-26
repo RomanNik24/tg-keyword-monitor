@@ -35,6 +35,24 @@ test('правила из config.json: математика без ЕГЭ', () =
   assert.equal(real.match('Профильная математика').matched, false);
 });
 
+test('дефис разделяет слова, а «не ЕГЭ» не блокирует математику', () => {
+  const text = 'ОГЭ-математика, не ЕГЭ';
+  const result = real.match(text);
+  assert.deepEqual(result.spans.map(([start, end]) => text.slice(start, end)), ['математика']);
+  assert.equal(real.match('Математика-ЕГЭ').matched, false);
+  assert.equal(real.match('Математика, не ЕГЭ или всё-таки ЕГЭ').matched, false);
+  assert.equal(real.match('Математика, не только ЕГЭ').matched, false);
+  assert.equal(real.match('Математика, не. ЕГЭ').matched, false);
+  assert.equal(real.match('Математика, не\nЕГЭ').matched, false);
+});
+
+test('разговорные варианты информатики срабатывают целыми словами', () => {
+  for (const text of ['Пробник по инфе', 'IT-репетитор', 'Преподаватель ИТ', 'Занятия по айти', 'Кодинг для школьников']) {
+    assert.ok(real.match(text).matched, text);
+  }
+  assert.equal(real.match('Нужен аудит, учебник на GitHub').matched, false);
+});
+
 test('прочее отсекается', () => {
   assert.equal(real.match('Нужен репетитор по физике').matched, false);
   assert.equal(real.match('Набираю учеников на информатику').matched, false);

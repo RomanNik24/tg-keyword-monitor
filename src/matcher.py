@@ -4,7 +4,9 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 
-_TOKEN = re.compile(r"\w+(?:-\w+)*")
+_TOKEN = re.compile(r"\w+")
+_NEGATION_BEFORE = re.compile(r"(?<!\w)не[^\S\r\n]+$")
+_WORD_CHAR = re.compile(r"\w")
 
 Span = tuple[int, int]
 
@@ -91,6 +93,15 @@ class Matcher:
                 spans.append((tokens[i][0], tokens[i + n - 1][1]))
         return spans
 
+    def _rule_excludes(self, word, compiled, norm_text: str, tokens) -> bool:
+        hits = self._find(compiled, norm_text, tokens)
+        if _norm(word.strip()) != "егэ":
+            return bool(hits)
+        return any(
+            _WORD_CHAR.match(norm_text, end) or not _NEGATION_BEFORE.search(norm_text, 0, start)
+            for start, end in hits
+        )
+
     def match(self, text: str) -> MatchResult:
         if not text:
             return MatchResult(False)
@@ -110,7 +121,7 @@ class Matcher:
             hits = [s for _, c in keywords for s in self._find(c, norm_text, tokens)]
             if not hits:
                 continue
-            blocker = next((w for w, c in excludes if self._find(c, norm_text, tokens)), None)
+            blocker = next((w for w, c in excludes if self._rule_excludes(w, c, norm_text, tokens)), None)
             if blocker:
                 blocked_by = blocker
             else:

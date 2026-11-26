@@ -7,6 +7,7 @@ import { formatMessage } from './format';
 import { sendToBot } from './notifier';
 import { Matcher, type MatchConfig } from './matcher';
 import { getChannelDifference } from './mtproto/methods/channels';
+import { parseStringSession } from './mtproto/session';
 import type { TlObject } from './mtproto/tl';
 
 interface Env {
@@ -44,8 +45,45 @@ type State = {
   lastError?: string;
 };
 
+type ExportChat = Omit<Setup, 'session' | 'config' | 'dedupMinutes'> & { pts: number };
+type SyncInput = {
+  session: string;
+  config: MatchConfig & { dedup_minutes?: number };
+  chats: ExportChat[];
+  intervalMs?: number;
+  rewind?: number;
+};
+
+const DEFAULT_INTERVAL = 45_000;
 const MIN_INTERVAL = 20_000;
 const json = (value: unknown, status = 200) => Response.json(value, { status });
+
+function initialState(pts: number, enabled: boolean, intervalMs: number): State {
+  return { pts, initialized: false, enabled, intervalMs, ticks: 0, failures: 0, matches: 0 };
+}
+
+function validateSync(input: SyncInput): void {
+  if (!input || typeof input.session !== 'string' || !input.config || !Array.isArray(input.chats)) {
+    throw new Error('Missing export data');
+  }
+  parseStringSession(input.session);
+  new Matcher(input.config);
+  for (const amount of [input.intervalMs, input.rewind, input.config.dedup_minutes]) {
+    if (amount !== undefined && (!Number.isSafeInteger(amount) || amount < 0)) {
+      throw new Error('Invalid sync options');
+    }
+  }
+  const ids = new Set<string>();
+  for (const chat of input.chats) {
+    if (!chat || typeof chat.channelId !== 'string' || !/^\d+$/.test(chat.channelId) ||
+        typeof chat.accessHash !== 'string' || !/^-?\d+$/.test(chat.accessHash) ||
+        typeof chat.title !== 'string' || (chat.username !== null && typeof chat.username !== 'string') ||
+        !Number.isSafeInteger(chat.pts) || chat.pts < 1 || ids.has(chat.channelId)) {
+      throw new Error('Invalid or repeated chat');
+    }
+    ids.add(chat.channelId);
+  }
+}
 
 function fullName(entity: TlObject | undefined): string {
   if (!entity) return '';
@@ -80,22 +118,35 @@ async function textKey(text: string): Promise<string> {
 }
 
 export class ChannelWatcher extends DurableObject<Env> {
+  private operations: Promise<unknown> = Promise.resolve();
+
+  private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.operations.then(operation);
+    this.operations = result.catch(() => undefined);
+    return result;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const { pathname } = new URL(request.url);
     const post = request.method === 'POST';
-    if (pathname === '/bootstrap' && post) return this.bootstrap(request);
-    if (pathname === '/start' && post) return this.start(request);
+    if (pathname === '/bootstrap' && post) return this.runExclusive(() => this.bootstrap(request));
+    if (pathname === '/start' && post) return this.runExclusive(() => this.start(request));
     if (pathname === '/stop' && post) {
-      await this.saveState({ enabled: false });
-      await this.ctx.storage.deleteAlarm();
+      await this.stopPolling();
       return json({ stopped: true });
     }
-    if (pathname === '/tick' && post) return json({ result: await this.step(), ...(await this.status()) });
+    if (pathname === '/tick' && post) {
+      return this.runExclusive(async () => json({ result: await this.step(), ...(await this.status()) }));
+    }
     if (pathname === '/status') return json(await this.status());
     return json({ error: 'not_found' }, 404);
   }
 
-  async alarm(): Promise<void> {
+  alarm(): Promise<void> {
+    return this.runExclusive(() => this.poll());
+  }
+
+  private async poll(): Promise<void> {
     const state = await this.ctx.storage.get<State>('state');
     if (!state?.enabled) return;
     let delay = state.intervalMs;
@@ -184,6 +235,47 @@ export class ChannelWatcher extends DurableObject<Env> {
     return { kind: result.diff.kind, found, sent, more: result.diff.kind === 'page' && !result.diff.final };
   }
 
+  applyConfiguration(setup: Setup, pts: number, activate: boolean, intervalMs?: number, rewind = 0): Promise<boolean> {
+    return this.runExclusive(async () => {
+      const [previousSetup, previous, alarm] = await Promise.all([
+        this.ctx.storage.get<Setup>('setup'),
+        this.ctx.storage.get<State>('state'),
+        this.ctx.storage.getAlarm(),
+      ]);
+      const interval = intervalMs === undefined
+        ? previous?.intervalMs ?? DEFAULT_INTERVAL
+        : Math.max(intervalMs || DEFAULT_INTERVAL, MIN_INTERVAL);
+      const enabled = activate || !previous || previous.enabled;
+      const sameSession = previousSetup?.session === setup.session;
+      const setupChanged = !previousSetup || !sameSession ||
+        previousSetup.accessHash !== setup.accessHash || previousSetup.title !== setup.title ||
+        previousSetup.username !== setup.username || previousSetup.dedupMinutes !== setup.dedupMinutes ||
+        Boolean(previousSetup.test) !== Boolean(setup.test) ||
+        JSON.stringify(previousSetup.config) !== JSON.stringify(setup.config);
+      const reset = !previous || rewind > 0;
+      const stateChanged = reset || !sameSession || previous.enabled !== enabled || previous.intervalMs !== interval;
+      if (stateChanged) {
+        const state = reset ? initialState(Math.max(1, pts - rewind), enabled, interval)
+          : { ...previous, enabled, intervalMs: interval,
+              ...(sameSession ? {} : { serverSalt: undefined, initialized: false }) };
+        if (setupChanged) await this.ctx.storage.put({ setup, state });
+        else await this.ctx.storage.put('state', state);
+      } else if (setupChanged) await this.ctx.storage.put('setup', setup);
+      const reschedule = enabled && (!alarm || reset || previous?.intervalMs !== interval);
+      if (reschedule) await this.ctx.storage.setAlarm(Date.now() + 1_000);
+      if (rewind > 0) await this.ctx.storage.delete('deliveries');
+      return setupChanged || stateChanged || reschedule;
+    });
+  }
+
+  stopPolling(): Promise<void> {
+    return this.runExclusive(async () => {
+      const state = await this.ctx.storage.get<State>('state');
+      if (state?.enabled) await this.ctx.storage.put('state', { ...state, enabled: false });
+      await this.ctx.storage.deleteAlarm();
+    });
+  }
+
   private async bootstrap(request: Request): Promise<Response> {
     const body = await request.json<Setup & { pts: number }>();
     if (!body.session || !body.channelId || !body.accessHash || !Number.isSafeInteger(body.pts)) {
@@ -191,22 +283,14 @@ export class ChannelWatcher extends DurableObject<Env> {
     }
     const { pts, ...setup } = body;
     const previous = await this.ctx.storage.get<State>('state');
-    const state: State = {
-      pts,
-      initialized: false,
-      enabled: previous?.enabled ?? false,
-      intervalMs: previous?.intervalMs ?? 45_000,
-      ticks: 0,
-      failures: 0,
-      matches: 0,
-    };
+    const state = initialState(pts, previous?.enabled ?? false, previous?.intervalMs ?? DEFAULT_INTERVAL);
     await this.ctx.storage.put({ setup, state });
     return json({ bootstrapped: true, title: setup.title, pts });
   }
 
   private async start(request: Request): Promise<Response> {
     const body = await request.json<{ intervalMs?: number }>().catch(() => ({} as { intervalMs?: number }));
-    const interval = Math.max(Number(body.intervalMs) || 45_000, MIN_INTERVAL);
+    const interval = Math.max(Number(body.intervalMs) || DEFAULT_INTERVAL, MIN_INTERVAL);
     await this.saveState({ enabled: true, intervalMs: interval });
     await this.ctx.storage.setAlarm(Date.now() + 1_000);
     return json({ started: true, intervalMs: interval });
@@ -252,6 +336,8 @@ export class ChannelWatcher extends DurableObject<Env> {
 
 /** Общее состояние: список чатов и недавно отправленные тексты. */
 export class Hub extends DurableObject<Env> {
+  private syncing = false;
+
   async claim(key: string, minutes: number): Promise<boolean> {
     if (minutes <= 0) return true;
     const now = Date.now();
@@ -272,12 +358,52 @@ export class Hub extends DurableObject<Env> {
     await this.ctx.storage.put('seen', seen);
   }
 
-  async setChats(ids: string[]): Promise<void> {
+  async setChats(ids: string[]): Promise<boolean> {
+    if (this.syncing) return false;
     await this.ctx.storage.put('chats', ids);
+    return true;
   }
 
   async chats(): Promise<string[]> {
     return (await this.ctx.storage.get<string[]>('chats')) ?? [];
+  }
+
+  async sync(input: SyncInput) {
+    if (this.syncing) return null;
+    this.syncing = true;
+    try {
+      const registered = await this.chats();
+      const existing = new Set(registered);
+      const desired = new Set(input.chats.map((chat) => chat.channelId));
+      const added = [...desired].filter((id) => !existing.has(id));
+      const pending = (await this.ctx.storage.get<string[]>('pendingChats')) ?? [];
+      // Запоминаем новые объекты до запуска: повтор синхронизации также найдёт их после сбоя.
+      const tracked = [...new Set([...pending, ...added])];
+      if (tracked.length !== pending.length) await this.ctx.storage.put('pendingChats', tracked);
+      const removed = [...new Set([...registered, ...tracked])].filter((id) => !desired.has(id));
+      let updated = 0;
+      for (const { pts, ...chat } of input.chats) {
+        const isNew = !existing.has(chat.channelId);
+        const changed = await this.watcher(chat.channelId).applyConfiguration({
+          ...chat, session: input.session, config: input.config, dedupMinutes: input.config.dedup_minutes ?? 60,
+        }, pts, isNew, input.intervalMs, input.rewind);
+        if (changed && !isNew) updated += 1;
+      }
+      for (const id of removed) await this.watcher(id).stopPolling();
+      if (tracked.length || removed.length) {
+        await this.ctx.storage.put({
+          chats: [...registered.filter((id) => desired.has(id)), ...added],
+          pendingChats: [],
+        });
+      }
+      return { added: added.length, updated, removed: removed.length, total: desired.size };
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  private watcher(id: string) {
+    return this.env.WATCHER.get(this.env.WATCHER.idFromName(id));
   }
 }
 
@@ -289,9 +415,20 @@ export default {
     const url = new URL(request.url);
     const hub = env.HUB.get(env.HUB.idFromName('hub'));
 
+    if (url.pathname === '/sync' && request.method === 'POST') {
+      let input: SyncInput;
+      try {
+        input = await request.json<SyncInput>();
+        validateSync(input);
+      } catch {
+        return json({ error: 'invalid_sync' }, 400);
+      }
+      const result = await hub.sync(input);
+      return result ? json(result) : json({ error: 'sync_in_progress' }, 409);
+    }
     if (url.pathname === '/chats' && request.method === 'POST') {
-      await hub.setChats(await request.json<string[]>());
-      return json({ ok: true });
+      const saved = await hub.setChats(await request.json<string[]>());
+      return saved ? json({ ok: true }) : json({ error: 'sync_in_progress' }, 409);
     }
     if (url.pathname === '/status' || url.pathname === '/start' || url.pathname === '/stop') {
       const body = request.method === 'POST' ? await request.text() : undefined;
